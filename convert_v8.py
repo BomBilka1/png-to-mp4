@@ -64,12 +64,56 @@ try:
 except ImportError:
     PIL_AVAILABLE = False
 
-VERSION  = "8.5.0"
+VERSION  = "8.6.0"
 DURATION = 10
 FPS      = 24
 IMAGE_FORMATS = ["png","jpg","webp","bmp","tiff","ico"]
 VIDEO_FORMATS = ["mp4","avi","mov","mkv","webm","gif"]
 MERGE_FORMATS = ["mp4","avi","mov","mkv","webm"]
+
+def _photos_to_pdf(files, output, cancelled, progress=lambda *_: None):
+    """Create A4 pages in photo order, publishing only a complete PDF."""
+    import io
+    from PIL import Image, ImageOps
+    from reportlab.pdfgen import canvas
+    from reportlab.lib.utils import ImageReader
+    from reportlab.lib.pagesizes import A4, landscape
+    if not files:
+        raise ValueError("Выберите хотя бы одну фотографию.")
+    with tempfile.TemporaryDirectory(prefix="vmp_pdf_", dir=Path(output).parent) as tmp:
+        target = os.path.join(tmp, "result.pdf")
+        doc = canvas.Canvas(target)
+        for index, filename in enumerate(files, 1):
+            if cancelled.is_set(): return False
+            try:
+                with Image.open(filename) as source:
+                    image = ImageOps.exif_transpose(source)
+                    image.load()
+                    if image.mode in ("RGBA", "LA") or "transparency" in image.info:
+                        rgba = image.convert("RGBA")
+                        background = Image.new("RGB", rgba.size, "white")
+                        background.paste(rgba, mask=rgba.getchannel("A"))
+                        image = background
+                    else:
+                        image = image.convert("RGB")
+                    width, height = image.size
+                    page = landscape(A4) if width > height else A4
+                    scale = min(page[0] / width, page[1] / height)
+                    w, h = width * scale, height * scale
+                    data = io.BytesIO()
+                    image.save(data, format="PNG")
+                    data.seek(0)
+                    doc.setPageSize(page)
+                    doc.drawImage(ImageReader(data), (page[0]-w)/2, (page[1]-h)/2, w, h)
+                    doc.showPage()
+            except Exception as exc:
+                raise ValueError(f"Не удалось обработать {Path(filename).name}: {exc}") from exc
+            progress(index, len(files), Path(filename).name)
+        if cancelled.is_set(): return False
+        doc.save()
+        if cancelled.is_set(): return False
+        os.replace(target, output)
+        return True
 
 def _gif_time(value, optional=False):
     """Parse seconds or HH:MM:SS; reject non-finite and negative values."""
@@ -2046,10 +2090,16 @@ class VideoMakerPro:
         p = tk.Frame(self._cf, bg=D["bg1"])
         self.pages["pdf"] = p
         _page_header(p, "Работа с PDF",
-                     "Объединение, разделение, редактирование страниц", PDF_COL)
+                     "Создание, объединение и редактирование PDF", PDF_COL)
 
         body = tk.Frame(p, bg=D["bg1"], pady=10)
         body.pack(fill="both", expand=True)
+
+        photos = _section(body, "Создать PDF из фото", PDF_COL)
+        tk.Label(photos, text="Каждая фотография станет отдельной страницей A4.",
+                 font=("Segoe UI", 9), bg=photos.cget("bg"), fg=D["t1"]).pack(anchor="w", pady=(0, 6))
+        _pill(photos, "  Фото в PDF", PDF_COL, self._start_photos_pdf, True).pack(anchor="w", ipady=3)
+        _divider(body)
 
         # ── 1. Объединить ──
         s1 = _section(body, "Объединить PDF файлы", PDF_COL)
@@ -2185,6 +2235,45 @@ class VideoMakerPro:
                 "Откройте командную строку и выполните:\n"
                 "pip install pypdf reportlab")
             return False
+
+    def _start_photos_pdf(self):
+        files = self._pick_files("photo")
+        if not files: return
+        ordered = self._pdf_order_dialog(list(files)) if len(files) > 1 else list(files)
+        if not ordered: return
+        output = filedialog.asksaveasfilename(title="Сохранить PDF", initialfile="photos.pdf",
+            defaultextension=".pdf", filetypes=[("PDF", "*.pdf")])
+        if not output: return
+        if any(os.path.normcase(os.path.realpath(f)) == os.path.normcase(os.path.realpath(output)) for f in ordered):
+            messagebox.showerror("Ошибка", "Нельзя перезаписать исходную фотографию."); return
+        popup = ProgressPopup(self.root, len(ordered), "#e8622a")
+        popup.grab_set()
+        cancelled = threading.Event(); finished = threading.Event(); result = {}
+        def cancel():
+            cancelled.set(); popup.file_lbl.configure(text="Отмена…")
+        popup.set_cancel(cancel); popup.protocol("WM_DELETE_WINDOW", cancel)
+        def worker():
+            try:
+                result["created"] = _photos_to_pdf(ordered, output, cancelled)
+            except Exception as exc:
+                result["error"] = str(exc)
+            finally:
+                finished.set()
+        def poll():
+            if not finished.is_set():
+                self.root.after(100, poll); return
+            popup.destroy()
+            if "error" in result:
+                self._err(result["error"]); return
+            if not result.get("created"):
+                self.logger.add("Создание PDF отменено", "WARNING"); return
+            self.logger.add(f"PDF сохранён: {output}", "SUCCESS")
+            if messagebox.askyesno("PDF готов", f"Сохранено: {output}\nСтраниц: {len(ordered)}\n\nОткрыть папку с результатом?"):
+                folder = str(Path(output).parent)
+                if sys.platform == "win32": os.startfile(folder)
+                else: subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", folder])
+        threading.Thread(target=worker, daemon=True).start()
+        self.root.after(100, poll)
 
     # ── PDF: объединить ──────────────────────────────────────
 
@@ -2991,7 +3080,7 @@ class VideoMakerPro:
                  font=("Courier New", 11, "bold"),
                  bg=D["bg2"], fg=PDF_COL).pack(side="left", pady=10)
 
-        tk.Label(win, text="Перетащите файлы для изменения порядка:",
+        tk.Label(win, text="Выберите файл и измените его порядок кнопками:",
                  font=("Segoe UI", 9), bg=D["bg0"], fg=D["t1"]).pack(anchor="w", padx=16, pady=(10, 4))
 
         lf = tk.Frame(win, bg=D["bg0"])
